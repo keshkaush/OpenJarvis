@@ -40,6 +40,10 @@ def ensure_registered() -> None:
 
     _reg_learned()
 
+    from openjarvis.learning.routing.jev import ensure_registered as _reg_jev
+
+    _reg_jev()
+
     # Intelligence training (optional deps)
     try:
         import openjarvis.learning.intelligence  # noqa: F401

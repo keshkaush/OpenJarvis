@@ -227,6 +227,40 @@ def chat(
     security = setup_security(config, engine, bus)
     engine = security.engine
 
+    # Jev: opt-in per-turn tier routing. Active only when [learning] is enabled
+    # and policy = "jev"; every other policy keeps chat's frozen-model default.
+    jev_enabled = False
+    jev_policy = None
+    jev_available: List[str] = []
+    try:
+        from openjarvis.learning import ensure_registered as _ensure_routing_registered
+
+        _routing_policy = ""
+        if getattr(config.learning, "enabled", False):
+            _routing_policy = getattr(config.learning.routing, "policy", "") or ""
+        if _routing_policy == "jev":
+            _ensure_routing_registered()
+            from openjarvis.core.registry import RouterPolicyRegistry
+
+            if RouterPolicyRegistry.contains("jev"):
+                from openjarvis.engine import discover_engines, discover_models
+                from openjarvis.intelligence import merge_discovered_models
+
+                _all_engines = discover_engines(config)
+                _all_models = discover_models(_all_engines)
+                for _ek, _ids in _all_models.items():
+                    merge_discovered_models(_ek, _ids)
+                jev_available = list(_all_models.get(engine_name, []))
+                jev_policy = RouterPolicyRegistry.create(
+                    "jev",
+                    available_models=jev_available,
+                    default_model=model,
+                    fallback_model=model,
+                )
+                jev_enabled = True
+    except Exception as exc:
+        logger.debug("Jev routing unavailable: %s", exc)
+
     # Resolve agent (optional)
     agent = None
     agent_key = agent_name or config.agent.default_agent
@@ -336,12 +370,19 @@ def chat(
         if voice_mode
         else ""
     )
+    jev_line = (
+        "  Routing: [cyan]jev[/cyan] — per-turn tier selection "
+        "(simple → small model, complex → large)\n"
+        if jev_enabled
+        else ""
+    )
     console.print(
         f"[green bold]OpenJarvis Chat[/green bold]\n"
         f"  Engine: [cyan]{_safe_rich_label(engine_name)}[/cyan]  "
         f"Model: [cyan]{_safe_rich_label(model)}[/cyan]"
         f"  Agent: [cyan]{_safe_rich_label(agent_key or 'direct')}[/cyan]\n"
         f"  Runtime: [cyan]{runtime_opts.summary(engine_name=engine_name)}[/cyan]\n"
+        f"{jev_line}"
         f"{voice_hint}"
         f"  Type /help for commands, /quit to exit.\n",
     )
@@ -487,6 +528,21 @@ def chat(
         # Add user message
         history.append(Message(role=Role.USER, content=user_input))
 
+        # Jev re-selects the model per turn from the request tier.
+        turn_model = model
+        turn_tier = ""
+        if jev_enabled and jev_policy is not None:
+            try:
+                from openjarvis.learning.routing.router import build_routing_context
+
+                _routing_ctx = build_routing_context(user_input)
+                _selected = jev_policy.select_model(_routing_ctx)
+                if _selected and (not jev_available or _selected in jev_available):
+                    turn_model = _selected
+                turn_tier = (_routing_ctx.metadata or {}).get("complexity_tier", "")
+            except Exception:
+                logger.debug("Jev routing failed for turn", exc_info=True)
+
         generation_history = history
         agent_context_message = None
         if config.agent.context_from_memory:
@@ -532,6 +588,7 @@ def chat(
                 for msg in history[:-1]:
                     if msg.role != Role.SYSTEM:
                         agent_context.conversation.add(msg)
+                agent._model = turn_model
                 response = agent.run(user_input, context=agent_context)
                 content = (
                     response.content if hasattr(response, "content") else str(response)
@@ -539,7 +596,7 @@ def chat(
             else:
                 result = engine.generate(
                     generation_history,
-                    model=model,
+                    model=turn_model,
                     **engine_kwargs,
                 )
                 content = (
@@ -550,12 +607,17 @@ def chat(
 
             history.append(Message(role=Role.ASSISTANT, content=content))
             console.print()
+            if jev_enabled and turn_tier:
+                console.print(
+                    f"[dim]Jev tier [cyan]{escape(turn_tier)}[/cyan] → "
+                    f"model [cyan]{_safe_rich_label(turn_model)}[/cyan][/dim]"
+                )
             console.print(Markdown(content))
             console.print()
             if voice_mode and speaking_enabled:
                 assert voice_session is not None
                 speak(
-                    make_spoken_reply(content, engine, model, engine_kwargs),
+                    make_spoken_reply(content, engine, turn_model, engine_kwargs),
                     console,
                     voice_session,
                 )

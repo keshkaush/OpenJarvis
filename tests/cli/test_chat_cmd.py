@@ -22,8 +22,8 @@ from openjarvis.cli._voice_chat import VOICE_EXIT, VoiceSession, record_voice, s
 from openjarvis.cli.chat_cmd import _read_input, _speak_toggle, chat
 from openjarvis.core.config import JarvisConfig
 from openjarvis.core.events import Event, EventBus, EventType
-from openjarvis.core.registry import AgentRegistry, ToolRegistry
-from openjarvis.core.types import Role, ToolCall, ToolResult
+from openjarvis.core.registry import AgentRegistry, ModelRegistry, ToolRegistry
+from openjarvis.core.types import ModelSpec, Role, ToolCall, ToolResult
 from openjarvis.memory.store import LocalFactStore
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
@@ -141,6 +141,69 @@ class TestChatCommand:
         assert result.exit_code == 0
         assert result.exception is None
         assert "Goodbye!" in result.output
+
+    def test_jev_per_turn_routing_swaps_model(self) -> None:
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.generate.return_value = {"content": "ok"}
+
+        config = JarvisConfig()
+        config.intelligence.default_model = "small"
+        config.agent.default_agent = ""
+        config.agent.context_from_memory = False
+        config.learning.enabled = True
+        config.learning.routing.policy = "jev"
+
+        ModelRegistry.register_value(
+            "small",
+            ModelSpec(
+                model_id="small",
+                name="small",
+                parameter_count_b=3.0,
+                context_length=4096,
+            ),
+        )
+        ModelRegistry.register_value(
+            "large",
+            ModelSpec(
+                model_id="large",
+                name="large",
+                parameter_count_b=70.0,
+                context_length=131072,
+            ),
+        )
+
+        with (
+            patch("openjarvis.cli.chat_cmd.load_config", return_value=config),
+            patch("openjarvis.engine.get_engine", return_value=("mock", engine)),
+            patch("openjarvis.intelligence.register_builtin_models"),
+            patch(
+                "openjarvis.security.setup_security",
+                return_value=SimpleNamespace(engine=engine),
+            ),
+            patch("openjarvis.engine.discover_engines", return_value=[]),
+            patch(
+                "openjarvis.engine.discover_models",
+                return_value={"mock": ["small", "large"]},
+            ),
+            patch("openjarvis.intelligence.merge_discovered_models"),
+        ):
+            result = CliRunner().invoke(
+                chat,
+                [],
+                input=(
+                    "hi\n"
+                    "Please explain step by step how the process of photosynthesis "
+                    "works in plants\n"
+                    "/quit\n"
+                ),
+            )
+
+        assert result.exit_code == 0
+        assert engine.generate.call_count == 2
+        routed = [c.kwargs.get("model") for c in engine.generate.call_args_list]
+        assert routed == ["small", "large"]
+        assert "Jev tier" in result.output
 
 
 class TestReadInput:
